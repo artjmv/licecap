@@ -97,6 +97,7 @@ class gif_encoder
   int lastbm_accumdelay; // delay of previous frame which is latent
   int loopcnt;
   LICE_pixel trans_mask;
+  bool wrote_frame; // a frame has actually reached the file
 
 public:
 
@@ -109,6 +110,17 @@ public:
     ctx=gifctx;
     loopcnt=use_loopcnt;
     trans_mask = LICE_RGBA(trans_chan_mask,trans_chan_mask,trans_chan_mask,0);
+    wrote_frame = false;
+  }
+
+  // A GIF only gets its header with the first frame, so a capture stopped with
+  // no frame at all (the 3 s pre-roll window) used to close into a 1-byte file
+  // nobody can open. Capture_Finish pushes the current bitmap through this.
+  bool has_frames() const { return wrote_frame; }
+
+  void frame_whole(LICE_IBitmap *bm)
+  {
+    if (bm) frame_new(bm,0,0,bm->getWidth(),bm->getHeight());
   }
   ~gif_encoder()
   {
@@ -134,7 +146,8 @@ public:
       
       int del = lastbm_accumdelay;
       if (del<1) del=1;
-      LICE_WriteGIFFrame(ctx,&bm,lastbm_coords[0],lastbm_coords[1],true,del,loopcnt);
+      if (LICE_WriteGIFFrame(ctx,&bm,lastbm_coords[0],lastbm_coords[1],true,del,loopcnt))
+        wrote_frame = true;
     }
     lastbm_accumdelay=0;
     lastbm_coords[2]=lastbm_coords[3]=0;
@@ -391,7 +404,7 @@ double g_frate_avg;
 DWORD g_ms_written;
 int g_cap_state; // 1=rec, 2=pause
 
-#define PREROLL_AMT 3000
+// LICEcap records from the first frame: there is no pre-roll countdown.
 DWORD g_cap_prerolluntil;
 DWORD g_last_frame_capture_time;
 
@@ -948,6 +961,9 @@ void Capture_Finish(HWND hwndDlg)
 #endif
   if (g_cap_gif)
   {
+    // stopping inside the pre-roll leaves nothing encoded: emit the frame on
+    // screen so the file on disk is a readable one-frame GIF
+    if (!g_cap_gif->has_frames()) g_cap_gif->frame_whole(g_cap_bm);
     delete g_cap_gif;
     g_cap_gif=0;
   }
@@ -1699,7 +1715,8 @@ static void TogglePause(HWND hwndDlg)
     delete g_cap_bm_txt;
     g_cap_bm_txt = NULL;
     g_insert_cnt = 0;
-    g_last_frame_capture_time = g_cap_prerolluntil = timeGetTime()+PREROLL_AMT;
+    g_cap_prerolluntil = 0;
+    g_last_frame_capture_time = timeGetTime();
     g_cap_state = 1;
     UpdateDimBoxes(hwndDlg);
   }
@@ -1844,7 +1861,9 @@ static bool BeginCapture(HWND hwndDlg, const char *fn)
   g_frate_avg=0.0;
   g_ms_written = 0;
 
-  g_last_frame_capture_time = g_cap_prerolluntil = timeGetTime()+PREROLL_AMT;
+  // No pre-roll countdown: the capture starts with the very first frame.
+  g_cap_prerolluntil = 0;
+  g_last_frame_capture_time = timeGetTime();
   g_cap_state=1;
   UpdateDimBoxes(hwndDlg);
   InvalidateRect(hwndDlg,NULL,TRUE);
@@ -1877,6 +1896,7 @@ static void StartTempCapture(HWND hwndDlg)
     MessageBoxA(hwndDlg,"Could not start the capture.","LICEcap",MB_OK|MB_ICONERROR);
     return;
   }
+
   lstrcpyn_safe(g_pending_fn,fn,sizeof(g_pending_fn));
   g_pending_unsaved = false;
 }
@@ -3120,6 +3140,19 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
       if (Editor_Active() &&
           Editor_Mouse(hwndDlg, WM_MOUSEMOVE, (short)LOWORD(lParam), (short)HIWORD(lParam)))
         return 1;
+    break;
+
+    case WM_MOUSEWHEEL:
+      if (Editor_Active())
+      {
+        POINT wp;
+        wp.x = (short)LOWORD(lParam);
+        wp.y = (short)HIWORD(lParam);
+        ScreenToClient(hwndDlg, &wp);
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (Editor_Wheel(hwndDlg, wp.x, wp.y, (short)HIWORD(wParam), shift))
+          return 1;
+      }
     break;
 
     case WM_LBUTTONUP:

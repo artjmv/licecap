@@ -49,6 +49,8 @@ static bool s_play;
 static DWORD s_next_tick;
 static int s_drag;                          // 0 none, 1 = A, 2 = B, 3 = playhead
 static int s_hot;                           // hovered element, for the button highlight
+static int s_zoom = 1;                      // 1 = whole GIF fits, higher zooms in
+static int s_view0;                         // left edge of the visible window, ms
 static char s_src[2048];
 
 #define SEG_A s_ra[s_sel]
@@ -192,10 +194,54 @@ static int edit_next_kept(int from)
   return from;
 }
 
+// visible window length in ms: the whole GIF at zoom 1, less when zoomed in
+static int edit_view_ms(void)
+{
+  const int total = edit_total_ms();
+  const int z = s_zoom > 0 ? s_zoom : 1;
+  int v = total / z;
+  if (v < 1) v = 1;
+  if (v > total) v = total;
+  return v;
+}
+
+static void edit_view_clamp(void)
+{
+  const int lim = edit_total_ms() - edit_view_ms();
+  if (s_view0 < 0) s_view0 = 0;
+  if (s_view0 > lim) s_view0 = lim;
+}
+
+// put ms in the middle of the window; used when zooming and when the
+// playhead walks off the visible part of the track
+static void edit_view_center(int ms)
+{
+  s_view0 = ms - edit_view_ms() / 2;
+  edit_view_clamp();
+}
+
+// keep ms visible, scrolling only when it left the window
+static void edit_view_follow(int ms)
+{
+  if (s_zoom <= 1) return;
+  const int v = edit_view_ms();
+  if (ms < s_view0 || ms > s_view0 + v)
+  {
+    edit_view_center(ms);
+    return;
+  }
+  // keep a small margin so the playhead is never glued to an edge
+  const int m = v / 8;
+  if (ms < s_view0 + m) s_view0 = ms - m;
+  else if (ms > s_view0 + v - m) s_view0 = ms - v + m;
+  edit_view_clamp();
+}
+
 static int edit_x_at_ms(const RECT *track, int ms)
 {
   const int span = track->right - track->left;
-  int x = track->left + (int)((double)ms * (double)span / (double)edit_total_ms() + 0.5);
+  const int v = edit_view_ms();
+  int x = track->left + (int)((double)(ms - s_view0) * (double)span / (double)v + 0.5);
   if (x < track->left) x = track->left;
   if (x > track->right) x = track->right;
   return x;
@@ -205,7 +251,7 @@ static int edit_ms_at_x(const RECT *track, int x)
 {
   const int span = track->right - track->left;
   if (span <= 0) return 0;
-  int ms = (int)((double)(x - track->left) * (double)edit_total_ms() / (double)span + 0.5);
+  int ms = s_view0 + (int)((double)(x - track->left) * (double)edit_view_ms() / (double)span + 0.5);
   if (ms < 0) ms = 0;
   if (ms > edit_total_ms()) ms = edit_total_ms();
   return ms;
@@ -349,6 +395,7 @@ static void edit_set_cur(HWND hwndDlg, int frame)
   if (frame < 0) frame = 0;
   if (frame >= n) frame = n - 1;
   s_cur = frame;
+  edit_view_follow(GIFEdit_StartMs(s_gif, s_cur));
   edit_invalidate(hwndDlg);
 }
 
@@ -367,6 +414,18 @@ static void edit_toggle_play(HWND hwndDlg)
 static void edit_seek_ms(HWND hwndDlg, int ms)
 {
   edit_set_cur(hwndDlg, GIFEdit_IndexAtMs(s_gif, ms));
+}
+
+// zoom the visible window; anchor_ms is kept in the middle of the track
+static void edit_zoom(HWND hwndDlg, int z, int anchor_ms)
+{
+  if (z < 1) z = 1;
+  if (z > 64) z = 64;
+  if (z == s_zoom) return;
+  s_zoom = z;
+  if (s_zoom <= 1) s_view0 = 0;
+  else edit_view_center(anchor_ms);
+  edit_invalidate(hwndDlg);
 }
 
 // ---------------------------------------------------------------------------
@@ -602,6 +661,8 @@ bool Editor_Open(HWND hwndDlg)
   s_drag = 0;
   s_hot = 0;
   s_cur = 0;
+  s_zoom = 1;
+  s_view0 = 0;
   edit_reset_ranges();
 
   LayoutControls(hwndDlg);
@@ -633,6 +694,8 @@ void Editor_Close(HWND hwndDlg)
   s_hot = 0;
   s_nr = 0;
   s_sel = 0;
+  s_zoom = 1;
+  s_view0 = 0;
   s_src[0] = 0;
 
   LayoutControls(hwndDlg);
@@ -873,6 +936,16 @@ bool Editor_Key(HWND hwndDlg, WPARAM vk)
       s_play = false;
       edit_set_handle(hwndDlg, 2, s_cur);
       return true;
+    case VK_OEM_PLUS:
+    case VK_ADD:
+      s_play = false;
+      edit_zoom(hwndDlg, s_zoom * 2, GIFEdit_StartMs(s_gif, s_cur));
+      return true;
+    case VK_OEM_MINUS:
+    case VK_SUBTRACT:
+      s_play = false;
+      edit_zoom(hwndDlg, s_zoom / 2, GIFEdit_StartMs(s_gif, s_cur));
+      return true;
     case 'N':
     case VK_INSERT:
       edit_add_range(hwndDlg);
@@ -898,6 +971,34 @@ bool Editor_Key(HWND hwndDlg, WPARAM vk)
       return true;
   }
   return false;
+}
+
+// wheel over the track: zoom in/out at the pointer, shift pans the window
+bool Editor_Wheel(HWND hwndDlg, int x, int y, int delta, bool shift)
+{
+  if (!s_open || Busy_Active() || delta == 0) return false;
+
+  EDITLAYOUT l;
+  edit_layout(hwndDlg, &l);
+  RECT hit = l.track;
+  InflateRect(&hit, 0, UI(10));
+  POINT p;
+  p.x = x;
+  p.y = y;
+  if (!PtInRect(&hit, p)) return false;
+
+  if (shift)
+  {
+    if (s_zoom <= 1) return true;
+    const int step = wdl_max(1, edit_view_ms() / 4);
+    s_view0 += (delta > 0 ? -step : step);
+    edit_view_clamp();
+    edit_invalidate(hwndDlg);
+    return true;
+  }
+
+  edit_zoom(hwndDlg, delta > 0 ? s_zoom * 2 : s_zoom / 2, edit_ms_at_x(&l.track, x));
+  return true;
 }
 
 bool Editor_Tick(HWND hwndDlg)
@@ -1104,7 +1205,9 @@ void Editor_Paint(HWND hwndDlg, HDC dc)
     const int span = l.track.right - l.track.left;
     if (n > 1 && span > 8)
     {
-      if (n <= 400)
+      const int vspan = edit_view_ms();
+      const int vis = vspan > 0 ? (int)((double)n * (double)vspan / (double)edit_total_ms() + 1.0) : n;
+      if (vis <= 400)
       {
         int i;
         for (i = 0; i < n; i++)
@@ -1172,8 +1275,12 @@ void Editor_Paint(HWND hwndDlg, HDC dc)
 
     tr.left = mid;
     tr.right = l.track.right;
-    snprintf(txt, sizeof(txt), "keep %s    %s / %s    frame %d/%d",
-             kept, cur, tot, s_cur + 1, edit_frames());
+    if (s_zoom > 1)
+      snprintf(txt, sizeof(txt), "keep %s    %s / %s    frame %d/%d    zoom %dx",
+               kept, cur, tot, s_cur + 1, edit_frames(), s_zoom);
+    else
+      snprintf(txt, sizeof(txt), "keep %s    %s / %s    frame %d/%d",
+               kept, cur, tot, s_cur + 1, edit_frames());
     edit_text(dc, &tr, txt, COL_TEXT_DIS, g_ui_font_small,
               DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
   }

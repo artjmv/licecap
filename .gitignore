@@ -35,3 +35,13 @@ _dropchk/
 
 # Scratch folder used by _uicheck13.ps1 (open-a-GIF tests)
 _opentest/
+
+# PI-Board project data (attachments, per-chat state): never commit
+.pi/
+
+# Release package copied to the repo root by hand (dist/ holds the real one)
+/LICEcap-*.zip
+
+# Throwaway UI/diagnostic scripts used while fixing behaviour
+_diag*/
+_rectest*.ps1

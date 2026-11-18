@@ -215,6 +215,8 @@ bool Editor_HitTest(HWND hwndDlg, int x, int y);
 enum { EDITOR_CUR_NONE = 0, EDITOR_CUR_HAND, EDITOR_CUR_HANDLE };
 int Editor_Cursor(HWND hwndDlg, int x, int y);
 bool Editor_Key(HWND hwndDlg, WPARAM vk);
+// mouse wheel over the timeline: zoom at the pointer, shift pans
+bool Editor_Wheel(HWND hwndDlg, int x, int y, int delta, bool shift);
 bool Editor_Tick(HWND hwndDlg);
 void Editor_Shutdown(void);
 
