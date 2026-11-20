@@ -194,6 +194,23 @@ static int edit_next_kept(int from)
   return from;
 }
 
+// nearest kept frame (ties go forward); used when dragging a handle drops the
+// frame the running playhead was on
+static int edit_nearest_kept(int frame)
+{
+  const int n = edit_frames();
+  int d;
+  if (n <= 0) return 0;
+  if (frame < 0) frame = 0;
+  if (frame > n - 1) frame = n - 1;
+  for (d = 0; frame - d >= 0 || frame + d < n; d++)
+  {
+    if (frame + d < n && edit_rng_at(frame + d) >= 0) return frame + d;
+    if (frame - d >= 0 && edit_rng_at(frame - d) >= 0) return frame - d;
+  }
+  return frame;
+}
+
 // visible window length in ms: the whole GIF at zoom 1, less when zoomed in
 static int edit_view_ms(void)
 {
@@ -473,8 +490,33 @@ static void edit_set_handle(HWND hwndDlg, int which, int f)
     SEG_B = f;
   }
 
-  s_cur = f;
-  edit_invalidate(hwndDlg);
+  // While the preview is running, a dragged handle must not stop it nor drag
+  // the playhead along: the loop just re-fits around the current frame, and
+  // only jumps when that frame fell into a dropped stretch.
+  bool jumped = false;
+  if (s_play)
+  {
+    if (edit_rng_at(s_cur) < 0)
+    {
+      s_cur = edit_nearest_kept(s_cur);
+      edit_view_follow(GIFEdit_StartMs(s_gif, s_cur));
+      s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
+      jumped = true;
+    }
+  }
+  else
+  {
+    s_cur = f;
+  }
+
+  if (s_play && !jumped)
+  {
+    // the preview frame is untouched: repaint only the strip
+    EDITLAYOUT l;
+    edit_layout(hwndDlg, &l);
+    InvalidateRect(hwndDlg, &l.strip, FALSE);
+  }
+  else edit_invalidate(hwndDlg);
 }
 
 static int edit_insert_range(int pos, int a, int b)
@@ -832,16 +874,18 @@ bool Editor_Mouse(HWND hwndDlg, UINT msg, int x, int y)
     InflateRect(&hit, 0, UI(8));
     if (PtInRect(&hit, p))
     {
-      s_play = false;
       int range, which;
       if (edit_handle_hit(&l, x, &range, &which))
       {
+        // Grabbing a limit never pauses: the preview keeps running while the
+        // start/end markers are dragged.
         s_sel = range;
         s_drag = which;
         edit_set_handle(hwndDlg, which, edit_frame_at_x(&l.track, edit_handle_x(&l, range, which)));
       }
       else
       {
+        s_play = false;
         s_drag = 3;
         const int f = edit_frame_at_x(&l.track, x);
         const int r = edit_rng_at(f);

@@ -38,6 +38,7 @@ _opentest/
 
 # PI-Board project data (attachments, per-chat state): never commit
 .pi/
+.pi-board/
 
 # Release package copied to the repo root by hand (dist/ holds the real one)
 /LICEcap-*.zip
