@@ -600,7 +600,10 @@ void Preview_LoopRestart(HWND hwndDlg)
   if (!hwndDlg || g_cap_state || Editor_Active()) return;
   if (!g_pending_unsaved || !g_pending_fn[0]) return;
 
+  s_loop_gif = NULL;
+  Busy_WaitBegin(hwndDlg, "Loading preview...");
   s_loop_gif = GIFEdit_Load(g_pending_fn);
+  Busy_WaitEnd();
   if (!s_loop_gif) return;
 
   const int w = GIFEdit_Width(s_loop_gif), h = GIFEdit_Height(s_loop_gif);
@@ -953,14 +956,17 @@ static LRESULT CALLBACK Busy_WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
   return DefWindowProc(hwnd, msg, wp, lp);
 }
 
-bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx)
+// The progress popup is shared by Busy_Run (worker + message loop) and
+// Busy_WaitBegin/End (work that must stay on the UI thread).
+struct BusyPopup
 {
-  if (s_busy || !fn) return false;
-  s_busy = true;
-  lstrcpyn_safe(s_busy_label, label, sizeof(s_busy_label));
-  InterlockedExchange(&s_busy_done, 0);
-  InterlockedExchange(&s_busy_total, total);
+  HWND wnd, text, detail, bar, owner;
+  BOOL owner_was_enabled;
+};
 
+static bool Busy_PopupOpen(BusyPopup *bp, HWND owner, const char *label)
+{
+  memset(bp, 0, sizeof(*bp));
   INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_PROGRESS_CLASS};
   InitCommonControlsEx(&icc);
   WNDCLASSA wc = {0};
@@ -977,12 +983,7 @@ bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx
     "LICEcap - Processing", WS_POPUP | WS_CAPTION | WS_SYSMENU,
     r.left + (r.right-r.left-w)/2, r.top + (r.bottom-r.top-h)/2,
     w, h, owner, NULL, g_hInst, NULL);
-  if (!popup)
-  {
-    s_busy = false;
-    MessageBoxA(owner, "Could not create the processing window.", "LICEcap", MB_ICONERROR);
-    return false;
-  }
+  if (!popup) return false;
   EnableMenuItem(GetSystemMenu(popup, FALSE), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
   HWND text = CreateWindowA("STATIC", label, WS_CHILD | WS_VISIBLE,
     UI(18), UI(14), UI(340), UI(24), popup, (HMENU)1, g_hInst, NULL);
@@ -991,15 +992,99 @@ bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx
   HWND bar = CreateWindowExA(0, PROGRESS_CLASSA, "", WS_CHILD | WS_VISIBLE | PBS_MARQUEE,
     UI(18), UI(48), UI(340), UI(20), popup, (HMENU)3, g_hInst, NULL);
   UI_ThemeDialog(popup); // includes the native dark/light title bar
-  SetWindowSubclass(bar, Busy_ProgressProc, 1, 0);
-  SendMessage(text, WM_SETFONT, (WPARAM)g_ui_font, TRUE);
-  SendMessage(detail, WM_SETFONT, (WPARAM)g_ui_font, TRUE);
-  SendMessage(bar, PBM_SETRANGE32, 0, 1000);
-  SendMessage(bar, PBM_SETMARQUEE, TRUE, 35);
-  const BOOL wasEnabled = IsWindowEnabled(owner);
+  if (bar) SetWindowSubclass(bar, Busy_ProgressProc, 1, 0);
+  if (text) SendMessage(text, WM_SETFONT, (WPARAM)g_ui_font, TRUE);
+  if (detail) SendMessage(detail, WM_SETFONT, (WPARAM)g_ui_font, TRUE);
+  if (bar)
+  {
+    SendMessage(bar, PBM_SETRANGE32, 0, 1000);
+    SendMessage(bar, PBM_SETMARQUEE, TRUE, 35);
+  }
+  bp->wnd = popup;
+  bp->text = text;
+  bp->detail = detail;
+  bp->bar = bar;
+  bp->owner = owner;
+  bp->owner_was_enabled = IsWindowEnabled(owner);
   EnableWindow(owner, FALSE);
   ShowWindow(popup, SW_SHOW);
   UpdateWindow(popup); // visible BEFORE starting work, even for slow disk I/O
+  // The capture window is often topmost while it records: make sure the
+  // progress window is the one on screen, not a window behind the owner.
+  BringWindowToTop(popup);
+  SetForegroundWindow(popup);
+  return true;
+}
+
+static void Busy_PopupClose(BusyPopup *bp)
+{
+  if (bp->wnd) DestroyWindow(bp->wnd);
+  if (bp->owner && bp->owner_was_enabled) EnableWindow(bp->owner, TRUE);
+  // A click that starts the work has already delivered its WM_LBUTTONUP while
+  // the busy loop pumped messages: never leave the window holding a capture,
+  // or the next click on the toolbar is swallowed by this window.
+  if (!(GetKeyState(VK_LBUTTON) & 0x8000)) ReleaseCapture();
+  memset(bp, 0, sizeof(*bp));
+}
+
+// Work that owns state the window paints (the GIF encoder, the preview reload)
+// cannot move to a worker, so the same popup is shown before it and destroyed
+// after. It cannot animate while the caller blocks, but it says what is
+// happening instead of leaving the window frozen with no feedback. Nested calls
+// keep the first label and the first window.
+static BusyPopup s_wait_popup;
+static int s_wait_depth;
+
+void Busy_WaitBegin(HWND owner, const char *label)
+{
+  const char *lab = (label && label[0]) ? label : "Working...";
+  if (s_wait_depth++ > 0) return;
+  if (!owner || !Busy_PopupOpen(&s_wait_popup, owner, lab))
+  {
+    s_wait_depth = 0;
+    return;
+  }
+  s_busy = true;
+  lstrcpyn_safe(s_busy_label, lab, sizeof(s_busy_label));
+  InterlockedExchange(&s_busy_done, 0);
+  InterlockedExchange(&s_busy_total, 0);
+  UpdateStatusText(owner);
+}
+
+void Busy_WaitEnd(void)
+{
+  if (s_wait_depth <= 0) return;
+  if (--s_wait_depth > 0) return;
+  if (s_wait_popup.wnd)
+  {
+    HWND owner = s_wait_popup.owner;
+    Busy_PopupClose(&s_wait_popup);
+    s_busy = false;
+    SetActiveWindow(owner);
+    UpdateStatusText(owner);
+    InvalidateRect(owner, NULL, TRUE);
+  }
+  else s_busy = false;
+}
+
+bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx)
+{
+  if (s_busy || !fn) return false;
+  s_busy = true;
+  lstrcpyn_safe(s_busy_label, label, sizeof(s_busy_label));
+  InterlockedExchange(&s_busy_done, 0);
+  InterlockedExchange(&s_busy_total, total);
+
+  BusyPopup popup_o;
+  if (!Busy_PopupOpen(&popup_o, owner, label))
+  {
+    s_busy = false;
+    MessageBoxA(owner, "Could not create the processing window.", "LICEcap", MB_ICONERROR);
+    return false;
+  }
+  HWND popup = popup_o.wnd;
+  HWND detail = popup_o.detail;
+  HWND bar = popup_o.bar;
 
   BusyJob job = { fn, ctx, false };
   HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, Busy_Worker, &job, 0, NULL);
@@ -1012,7 +1097,7 @@ bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx
     const LONG done = InterlockedCompareExchange(&s_busy_done, 0, 0);
     const LONG count = InterlockedCompareExchange(&s_busy_total, 0, 0);
     char buf[160];
-    if (count > 0)
+    if (count > 0 && bar)
     {
       if (!determinate)
       {
@@ -1025,7 +1110,7 @@ bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx
         (int)((double)done * 100 / count), done, count, (GetTickCount()-started)/1000);
     }
     else snprintf(buf, sizeof(buf), "Processing... %lus", (GetTickCount()-started)/1000);
-    SetWindowTextA(detail, buf);
+    if (detail) SetWindowTextA(detail, buf);
     RedrawWindow(popup, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     UpdateStatusText(owner);
     MsgWaitForMultipleObjects(1, &thread, FALSE, 50, QS_ALLINPUT);
@@ -1038,8 +1123,7 @@ bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx
     }
   }
   if (thread) CloseHandle(thread); // wait above is also the result memory barrier
-  if (wasEnabled) EnableWindow(owner, TRUE);
-  DestroyWindow(popup);
+  Busy_PopupClose(&popup_o);
   s_busy = false;
   SetActiveWindow(owner);
   UpdateStatusText(owner);
@@ -1183,11 +1267,15 @@ void Capture_Finish(HWND hwndDlg)
 #endif
   if (g_cap_gif)
   {
+    // Flushing the recording is the slowest part of Stop and of closing the
+    // window while it records: say so instead of freezing without feedback.
+    Busy_WaitBegin(hwndDlg, "Finishing recording...");
     // stopping inside the pre-roll leaves nothing encoded: emit the frame on
     // screen so the file on disk is a readable one-frame GIF
     if (!g_cap_gif->has_frames()) g_cap_gif->frame_whole(g_cap_bm);
     delete g_cap_gif;
     g_cap_gif=0;
+    Busy_WaitEnd();
   }
 #ifdef TEST_MULTIPLE_MODES
   delete g_cap_gif2;
@@ -3070,6 +3158,12 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
           {
             if (Editor_Active()) Editor_Close(hwndDlg);
             DiscardPending();
+            // New leaves nothing to preview: drop the retained frame so the
+            // box goes back to the empty capture hole instead of keeping the
+            // last recording on screen.
+            Preview_StillFree();
+            ApplyWindowRegion(hwndDlg);
+            InvalidateRect(hwndDlg,NULL,TRUE);
             UpdateDimBoxes(hwndDlg);
           }
         break;
@@ -3389,7 +3483,12 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
         SetFocus(hwndDlg);
         // Close/Apply can leave edit mode inside Editor_Mouse. Do not capture
         // the mouse afterwards: there would be no active editor to release it.
-        if (Editor_Active()) SetCapture(hwndDlg);
+        // Apply/Close also run a modal busy loop that dispatches the queued
+        // WM_LBUTTONUP behind our back: capturing then would leave the window
+        // holding the mouse with no button down, and every later click on the
+        // toolbar would go to this window instead of the button.
+        if (Editor_Active() && (GetKeyState(VK_LBUTTON) & 0x8000)) SetCapture(hwndDlg);
+        else ReleaseCapture();
         return 1;
       }
     break;

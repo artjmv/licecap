@@ -81,10 +81,15 @@ E:\Proyectos\licecap\run-licecap.bat
 %USERPROFILE%\Desktop\run-licecap.bat   (copia en el escritorio)
 ```
 
-Both files are identical. The launcher resolves the project by absolute path
-(`E:\Proyectos\licecap`), so it works when double-clicked from the Desktop; it
-falls back to `%~dp0..` / `%~dp0` if the project is moved. If the project is
-moved to another drive, edit the `PROJ` line of the `.bat`.
+Both files are identical. The launcher now **compiles before running**: it
+finds MSBuild (VS 2022 Community/Professional/Enterprise/BuildTools, or any
+edition through `vswhere`), builds `Release|x64` incrementally (a no-change
+build takes about a second) and only starts the EXE if the build succeeded; if
+it fails it prints the error and does not open the previous EXE. It resolves
+the project by absolute path (`E:\Proyectos\licecap`), so it works when
+double-clicked from the Desktop; it falls back to `%~dp0..` / `%~dp0` if the
+project is moved. If the project is moved to another drive, edit the `PROJ`
+line of the `.bat`.
 
 or directly one of:
 

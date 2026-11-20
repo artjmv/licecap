@@ -780,7 +780,17 @@ void Editor_Close(HWND hwndDlg)
 
 bool Editor_Apply(HWND hwndDlg)
 {
-  if (!s_open || !s_gif || !g_pending_fn[0] || Busy_Active()) return false;
+  if (!s_open || !s_gif || Busy_Active()) return false;
+  if (!g_pending_fn[0] || !g_pending_unsaved)
+  {
+    // Nothing to rewrite (the recording was saved or replaced while the editor
+    // stayed open): say so instead of leaving the click without an answer.
+    MessageBoxA(hwndDlg,
+      "This GIF is no longer the recording being edited; it was saved or "
+      "replaced.\n\nClose the editor and open it again to keep trimming.",
+      "LICEcap", MB_OK | MB_ICONINFORMATION);
+    return false;
+  }
 
   const int n = edit_frames();
   int firsts[EDIT_MAX_RANGES], lasts[EDIT_MAX_RANGES], cnt = 0, k;

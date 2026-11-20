@@ -70,6 +70,8 @@
 #define IDC_EDITMODE                    1053
 // Drop-down row under Save: the bookmark folder recordings are saved into.
 #define IDC_BOOKMARKDROP                1054
+// Minimize button of the app-drawn caption (next to the close one).
+#define IDC_MINBTN                      1055
 
 #define IDM_NEW                         40001
 #define IDM_FPS10                       40002

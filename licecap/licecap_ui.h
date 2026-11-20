@@ -268,6 +268,12 @@ void Preview_LoopTick(HWND hwndDlg);        // advances the loop when a frame is
 // ---------------------------------------------------------------------------
 typedef bool (*BusyWorkFn)(void *ctx);
 bool Busy_Run(HWND owner, const char *label, int total, BusyWorkFn fn, void *ctx);
+// Same window, without a worker: for work that has to run on the UI thread
+// (the GIF encoder, the preview reload). Shown before the work, destroyed
+// after; the bar cannot animate while the caller blocks, but the label says
+// what is happening instead of leaving the window frozen. Nesting is allowed.
+void Busy_WaitBegin(HWND owner, const char *label);
+void Busy_WaitEnd(void);
 void Busy_Progress(void *ctx, int done, int total);
 bool Busy_Active(void);
 void GetViewRectSize(int *w, int *h);

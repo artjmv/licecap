@@ -177,9 +177,10 @@ void LayoutControls(HWND hwndDlg)
     if (cw < 1) cw = 1;
     if (ch < 1) ch = 1;
     SetWindowPos(vr, NULL, UI(1), caph, cw, ch, SWP_NOZORDER|SWP_NOACTIVATE);
-    // While the timeline editor is open the capture hole becomes a preview
-    // painted by the main window, so the static child has to go away.
-    ShowWindow(vr, Editor_Active() ? SW_HIDE : SW_SHOWNA);
+    // While the timeline editor is open, or while the preview of the last
+    // capture is playing, the capture hole becomes a preview painted by the
+    // main window, so the static child has to go away.
+    ShowWindow(vr, (Editor_Active() || Preview_StillActive()) ? SW_HIDE : SW_SHOWNA);
   }
 }
 
@@ -187,18 +188,27 @@ void LayoutControls(HWND hwndDlg)
 // keeping the caption, the 1px frame and the toolbar clickable.
 void ApplyWindowRegion(HWND hwndDlg)
 {
+  HWND vr = GetDlgItem(hwndDlg, IDC_VIEWRECT);
+
   // In edit mode the whole window is opaque: the hole is covered by the
   // preview of the recording, which the main window paints itself. The looping
   // preview of the last capture covers the hole the same way, so stopping a
   // recording never leaves the box empty.
   if (Editor_Active() || Preview_StillActive())
   {
+    // The empty static child would sit on top of that preview and show its
+    // white background instead of the GIF: hide it while the window is opaque.
+    if (vr) ShowWindow(vr, SW_HIDE);
     SetWindowRgn(hwndDlg,NULL,TRUE);
     return;
   }
 
-  HWND vr = GetDlgItem(hwndDlg, IDC_VIEWRECT);
-  if (!vr) return;
+  if (!vr)
+  {
+    SetWindowRgn(hwndDlg,NULL,TRUE);
+    return;
+  }
+  ShowWindow(vr, SW_SHOWNA);
 
   RECT wr, vr2;
   GetWindowRect(hwndDlg,&wr);
