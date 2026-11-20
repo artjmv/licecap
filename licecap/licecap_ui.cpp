@@ -546,6 +546,118 @@ void UpdateDimBoxes(HWND hwndDlg)
   UpdateStatusText(hwndDlg);
 }
 
+// ---------------------------------------------------------------------------
+// still preview of the last capture (fork-only)
+// ---------------------------------------------------------------------------
+// Stopping a capture used to give the hole back: the desktop showed through
+// where the GIF had just been recorded, which reads as an empty preview. The
+// frame on screen when the capture stops is kept (a single frame, no GIF is
+// parsed) and painted there until a new capture starts or the timeline editor
+// takes the area over.
+static void *s_still_px;                 // BGRA, top-down, w*4 stride
+static int s_still_w, s_still_h;
+
+void Preview_StillFree(void)
+{
+  free(s_still_px);
+  s_still_px = NULL;
+  s_still_w = 0;
+  s_still_h = 0;
+}
+
+// LICE bitmaps can pad their row span, so the rows are repacked into a buffer
+// StretchDIBits can read directly.
+void Preview_StillKeep(LICE_IBitmap *bm)
+{
+  Preview_StillFree();
+  if (!bm) return;
+
+  const int w = bm->getWidth(), h = bm->getHeight(), span = bm->getRowSpan();
+  if (w <= 0 || h <= 0 || span < w) return;
+
+  unsigned char *dst = (unsigned char *)malloc((size_t)w * (size_t)h * (size_t)sizeof(LICE_pixel));
+  if (!dst) return;
+
+  const unsigned char *src = (const unsigned char *)bm->getBits();
+  if (!src)
+  {
+    free(dst);
+    return;
+  }
+
+  // getRowSpan() counts pixels, so the byte stride is span * sizeof(LICE_pixel).
+  const size_t rowbytes = (size_t)w * sizeof(LICE_pixel);
+  const size_t stride = (size_t)span * sizeof(LICE_pixel);
+  int y;
+  for (y = 0; y < h; y++)
+    memcpy(dst + (size_t)y * rowbytes, src + (size_t)y * stride, rowbytes);
+
+  s_still_px = dst;
+  s_still_w = w;
+  s_still_h = h;
+}
+
+// Same, from a plain BGRA canvas: the editor hands over the frame it is showing
+// when it closes, so the box keeps that GIF instead of the empty hole.
+void Preview_StillKeepPixels(const unsigned int *px, int w, int h)
+{
+  Preview_StillFree();
+  if (!px || w <= 0 || h <= 0) return;
+
+  unsigned char *dst = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+  if (!dst) return;
+  memcpy(dst, px, (size_t)w * (size_t)h * 4);
+
+  s_still_px = dst;
+  s_still_w = w;
+  s_still_h = h;
+}
+
+bool Preview_StillActive(void)
+{
+  return s_still_px != NULL && !g_cap_state && !Editor_Active();
+}
+
+// The capture rect, letterboxed on black, like the editor preview.
+void Preview_StillPaint(HWND hwndDlg, HDC dc)
+{
+  HWND view = GetDlgItem(hwndDlg, IDC_VIEWRECT);
+  RECT vr;
+  if (!view || !s_still_px || !GetWindowRect(view, &vr)) return;
+  MapWindowPoints(NULL, hwndDlg, (LPPOINT)&vr, 2);
+
+  HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+  FillRect(dc, &vr, black);
+  DeleteObject(black);
+
+  const int aw = vr.right - vr.left, ah = vr.bottom - vr.top;
+  if (aw < 1 || ah < 1) return;
+
+  int dw = aw, dh = (int)((double)aw * (double)s_still_h / (double)s_still_w + 0.5);
+  if (dh > ah)
+  {
+    dh = ah;
+    dw = (int)((double)ah * (double)s_still_w / (double)s_still_h + 0.5);
+  }
+  if (dw < 1) dw = 1;
+  if (dh < 1) dh = 1;
+  const int dx = vr.left + (aw - dw) / 2;
+  const int dy = vr.top + (ah - dh) / 2;
+
+  BITMAPINFO bi;
+  memset(&bi, 0, sizeof(bi));
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = s_still_w;
+  bi.bmiHeader.biHeight = -s_still_h;
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+
+  SetStretchBltMode(dc, COLORONCOLOR);
+  StretchDIBits(dc, dx, dy, dw, dh, 0, 0, s_still_w, s_still_h, s_still_px, &bi,
+                DIB_RGB_COLORS, SRCCOPY);
+}
+
 
 DWORD g_pause_time; // time of last pause
 DWORD g_insert_cnt=0; // number of frames inserted, purely for display
@@ -967,7 +1079,6 @@ void Capture_Finish(HWND hwndDlg)
     delete g_cap_gif;
     g_cap_gif=0;
   }
-
 #ifdef TEST_MULTIPLE_MODES
   delete g_cap_gif2;
   g_cap_gif2 = 0;
@@ -975,10 +1086,19 @@ void Capture_Finish(HWND hwndDlg)
   g_cap_gif3 = 0;
 #endif
 
+  // Keep the frame that is on screen: it is what the still preview shows once
+  // the hole is covered again.
+  Preview_StillKeep(g_cap_bm);
+
   delete g_cap_bm;
   g_cap_bm=0;
 
   UpdateDimBoxes(hwndDlg);
+
+  // The capture is over: cover the hole with the last frame instead of letting
+  // the desktop show through it, and repaint the whole window.
+  ApplyWindowRegion(hwndDlg);
+  InvalidateRect(hwndDlg,NULL,TRUE);
 }
 
 #ifdef VIDEO_ENCODER_SUPPORT
@@ -1865,6 +1985,9 @@ static bool BeginCapture(HWND hwndDlg, const char *fn)
   g_cap_prerolluntil = 0;
   g_last_frame_capture_time = timeGetTime();
   g_cap_state=1;
+  // Recording again: the desktop has to show through the capture rect, so the
+  // still preview of the previous recording gives the hole back.
+  ApplyWindowRegion(hwndDlg);
   UpdateDimBoxes(hwndDlg);
   InvalidateRect(hwndDlg,NULL,TRUE);
   return true;
@@ -2364,6 +2487,7 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 
       Capture_Finish(hwndDlg);
       Editor_Shutdown();
+      Preview_StillFree();
 
       KillTimer(hwndDlg,1);
 #ifdef _WIN32
@@ -2665,7 +2789,12 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
       if (dc)
       {
         if (Editor_Active()) Editor_Paint(hwndDlg,dc);
-        else UI_PaintCaption(hwndDlg,dc);
+        else
+        {
+          // The last capture stays on screen instead of an empty capture hole.
+          if (Preview_StillActive()) Preview_StillPaint(hwndDlg,dc);
+          UI_PaintCaption(hwndDlg,dc);
+        }
       }
       EndPaint(hwndDlg,&ps);
     }
@@ -2698,7 +2827,7 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
       if (wParam)
       {
         LPDRAWITEMSTRUCT di = (LPDRAWITEMSTRUCT)lParam;
-        if (di->CtlID == IDC_CLOSEBTN) DrawCaptionCloseButton(di);
+        if (di->CtlID == IDC_CLOSEBTN || di->CtlID == IDC_MINBTN) DrawCaptionButton(di);
         else DrawToolButton(di);
         return 1;
       }
@@ -2789,6 +2918,12 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 
         case IDC_CLOSEBTN:
           SendMessage(hwndDlg,WM_CLOSE,0,0);
+        break;
+
+        case IDC_MINBTN:
+          // App-drawn caption: the system caption (and its minimize box) is
+          // gone, so minimizing is explicit.
+          ShowWindow(hwndDlg,SW_MINIMIZE);
         break;
 
         case IDC_SAVE:

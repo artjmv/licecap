@@ -1,4 +1,4 @@
-﻿/*
+/*
     LICEcap - GifCam-style Windows UI (fork-only code)
 
     Shared interface between licecap_ui.cpp (application, capture engine wiring,
@@ -143,7 +143,8 @@ void UI_SetDarkMode(HWND hwndDlg, bool dark);
 int UI_CaptionHeight(void);
 void UI_CaptionRect(HWND hwndDlg, RECT *r);
 void UI_PaintCaption(HWND hwndDlg, HDC dc);
-void DrawCaptionCloseButton(LPDRAWITEMSTRUCT di);
+// Paints a caption button: the close cross, or the minimize bar (IDC_MINBTN).
+void DrawCaptionButton(LPDRAWITEMSTRUCT di);
 void LayoutControls(HWND hwndDlg);
 void ApplyWindowRegion(HWND hwndDlg);
 bool ButtonIsLive(int id);
@@ -239,6 +240,20 @@ void SetDefaultWindowSize(HWND hwndDlg);
 void UpdateDimBoxes(HWND hwndDlg);
 void UpdateCaption(HWND hwndDlg);
 void UpdateStatusText(HWND hwndDlg);
+
+// ---------------------------------------------------------------------------
+// Still preview of the last capture. The capture is a hole cut out of the
+// window, so stopping it would leave an empty rectangle: the frame that was on
+// screen is kept and painted there until a new capture starts or the timeline
+// editor takes the area over.
+// ---------------------------------------------------------------------------
+class LICE_IBitmap;
+void Preview_StillKeep(LICE_IBitmap *bm);   // snapshot the frame being captured
+// Snapshot of a plain BGRA canvas (the editor preview) when it closes.
+void Preview_StillKeepPixels(const unsigned int *px, int w, int h);
+void Preview_StillFree(void);
+bool Preview_StillActive(void);
+void Preview_StillPaint(HWND hwndDlg, HDC dc);
 
 // ---------------------------------------------------------------------------
 // Run one worker while a modal progress window keeps the UI message loop alive.

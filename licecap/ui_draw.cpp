@@ -1,4 +1,4 @@
-﻿/*
+/*
     ui_draw.cpp - geometry, window region and painting of the main window.
 
     Split out of licecap_ui.cpp (fork-only GifCam-style UI), code unchanged.
@@ -48,7 +48,7 @@ void UI_PaintCaption(HWND hwndDlg, HDC dc)
 
   RECT tr = cr;
   tr.left = left;
-  tr.right = cr.right - UI(UI_CAPTION_H) - UI(6);
+  tr.right = cr.right - 2*(UI(UI_CAPTION_H)) - UI(8);
 
   SetBkMode(dc,TRANSPARENT);
   HFONT f = g_ui_font ? g_ui_font : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
@@ -65,11 +65,12 @@ void UI_PaintCaption(HWND hwndDlg, HDC dc)
   DeleteObject(pen);
 }
 
-void DrawCaptionCloseButton(LPDRAWITEMSTRUCT di)
+void DrawCaptionButton(LPDRAWITEMSTRUCT di)
 {
   HDC dc = di->hDC;
   RECT r = di->rcItem;
-  const bool hot = (g_hot_btn == IDC_CLOSEBTN);
+  const bool ismin = (di->CtlID == IDC_MINBTN);
+  const bool hot = (g_hot_btn == di->CtlID);
   const bool pressed = (di->itemState & ODS_SELECTED) != 0;
 
   HBRUSH hb = CreateSolidBrush(pressed ? COL_BTN_DOWN : hot ? COL_BTN_HOT : COL_BG);
@@ -79,10 +80,20 @@ void DrawCaptionCloseButton(LPDRAWITEMSTRUCT di)
   const int m = UI(5);
   HPEN p = CreatePen(PS_SOLID,1, hot ? COL_TEXT : COL_TEXT_DIS);
   HGDIOBJ op = SelectObject(dc,p);
-  MoveToEx(dc,r.left+m,r.top+m,NULL);
-  LineTo(dc,r.right-m-1,r.bottom-m-1);
-  MoveToEx(dc,r.right-m-1,r.top+m,NULL);
-  LineTo(dc,r.left+m,r.bottom-m-1);
+  if (ismin)
+  {
+    // Minimize: a single bar centred on the button.
+    const int y = (r.top+r.bottom)/2;
+    MoveToEx(dc,r.left+m,y,NULL);
+    LineTo(dc,r.right-m-1,y);
+  }
+  else
+  {
+    MoveToEx(dc,r.left+m,r.top+m,NULL);
+    LineTo(dc,r.right-m-1,r.bottom-m-1);
+    MoveToEx(dc,r.right-m-1,r.top+m,NULL);
+    LineTo(dc,r.left+m,r.bottom-m-1);
+  }
   SelectObject(dc,op);
   DeleteObject(p);
 }
@@ -151,12 +162,12 @@ void LayoutControls(HWND hwndDlg)
   }
 
   HWND cl = GetDlgItem(hwndDlg, IDC_CLOSEBTN);
-  if (cl)
-  {
-    int cs = caph - UI(6);
-    if (cs < UI(14)) cs = UI(14);
-    MoveWindow(cl, rc.right - pad - cs, (caph-cs)/2, cs, cs, TRUE);
-  }
+  int cs = caph - UI(6);
+  if (cs < UI(14)) cs = UI(14);
+  if (cl) MoveWindow(cl, rc.right - pad - cs, (caph-cs)/2, cs, cs, TRUE);
+
+  HWND mn = GetDlgItem(hwndDlg, IDC_MINBTN);
+  if (mn) MoveWindow(mn, rc.right - pad - 2*cs - UI(2), (caph-cs)/2, cs, cs, TRUE);
 
   HWND vr = GetDlgItem(hwndDlg, IDC_VIEWRECT);
   if (vr)
@@ -177,8 +188,10 @@ void LayoutControls(HWND hwndDlg)
 void ApplyWindowRegion(HWND hwndDlg)
 {
   // In edit mode the whole window is opaque: the hole is covered by the
-  // preview of the recording, which the main window paints itself.
-  if (Editor_Active())
+  // preview of the recording, which the main window paints itself. The still
+  // preview of the last capture covers the hole the same way, so stopping a
+  // recording never leaves the box empty.
+  if (Editor_Active() || Preview_StillActive())
   {
     SetWindowRgn(hwndDlg,NULL,TRUE);
     return;
@@ -419,7 +432,7 @@ void UpdateHoverState(HWND hwndDlg)
   {
     POINT p;
     GetCursorPos(&p);
-    static const int ids[] = { IDC_REC, IDC_EDITBTN, IDC_SAVE, IDC_BOOKMARKDROP, IDC_EDITMODE, IDC_PRESETS, IDC_CLOSEBTN };
+    static const int ids[] = { IDC_REC, IDC_EDITBTN, IDC_SAVE, IDC_BOOKMARKDROP, IDC_EDITMODE, IDC_PRESETS, IDC_CLOSEBTN, IDC_MINBTN };
     int i;
     for (i = 0; i < (int)(sizeof(ids)/sizeof(ids[0])); i++)
     {
@@ -443,7 +456,7 @@ void UpdateHoverState(HWND hwndDlg)
 
   HWND f = GetFocus();
   int fid = f ? GetDlgCtrlID(f) : 0;
-  if (fid != IDC_REC && fid != IDC_EDITBTN && fid != IDC_SAVE && fid != IDC_BOOKMARKDROP && fid != IDC_EDITMODE && fid != IDC_PRESETS && fid != IDC_CLOSEBTN) fid = 0;
+  if (fid != IDC_REC && fid != IDC_EDITBTN && fid != IDC_SAVE && fid != IDC_BOOKMARKDROP && fid != IDC_EDITMODE && fid != IDC_PRESETS && fid != IDC_CLOSEBTN && fid != IDC_MINBTN) fid = 0;
   if (fid != g_focus_btn)
   {
     HWND oldb = g_focus_btn ? GetDlgItem(hwndDlg,g_focus_btn) : NULL;

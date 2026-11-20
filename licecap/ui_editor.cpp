@@ -1,4 +1,4 @@
-/*
+﻿/*
     ui_editor.cpp - timeline trim editor for the pending recording or an opened
     GIF (fork-only).
 
@@ -51,6 +51,7 @@ static int s_drag;                          // 0 none, 1 = A, 2 = B, 3 = playhea
 static int s_hot;                           // hovered element, for the button highlight
 static int s_zoom = 1;                      // 1 = whole GIF fits, higher zooms in
 static int s_view0;                         // left edge of the visible window, ms
+static int s_last_ok;                       // last frame that composed, for the still fallback
 static char s_src[2048];
 
 #define SEG_A s_ra[s_sel]
@@ -303,7 +304,11 @@ static void edit_layout(HWND hwndDlg, EDITLAYOUT *l)
   const int sh = UI(64);
   l->strip = c;
   l->strip.top = c.bottom - sh;
-  if (l->strip.top < c.top + UI(20)) l->strip.top = c.top + UI(20);
+  // The preview box must never collapse: keep a minimum height for the image
+  // and let the strip give the space back on a very small window.
+  const int minprev = UI(36);
+  if (l->strip.top < c.top + minprev) l->strip.top = c.top + minprev;
+  if (l->strip.top > c.bottom - UI(20)) l->strip.top = c.bottom - UI(20);
 
   l->preview = c;
   l->preview.bottom = l->strip.top > c.top ? l->strip.top - UI(1) : c.top;
@@ -703,6 +708,7 @@ bool Editor_Open(HWND hwndDlg)
   s_drag = 0;
   s_hot = 0;
   s_cur = 0;
+  s_last_ok = 0;
   s_zoom = 1;
   s_view0 = 0;
   edit_reset_ranges();
@@ -728,6 +734,17 @@ void Editor_Close(HWND hwndDlg)
 #endif
 
   KillTimer(hwndDlg, 2);
+
+#ifdef _WIN32
+  // Hand the frame on screen to the main window: closing the editor must leave
+  // the GIF visible in its box, not an empty capture hole.
+  {
+    const int gw = GIFEdit_Width(s_gif), gh = GIFEdit_Height(s_gif);
+    unsigned int *px = (gw > 0 && gh > 0) ? GIFEdit_Compose(s_gif, s_cur) : NULL;
+    if (px) Preview_StillKeepPixels(px, gw, gh);
+  }
+#endif
+
   GIFEdit_Free(s_gif);
   s_gif = NULL;
   s_open = false;
@@ -738,6 +755,7 @@ void Editor_Close(HWND hwndDlg)
   s_sel = 0;
   s_zoom = 1;
   s_view0 = 0;
+  s_last_ok = 0;
   s_src[0] = 0;
 
   LayoutControls(hwndDlg);
@@ -800,7 +818,41 @@ bool Editor_Apply(HWND hwndDlg)
     return false;
   }
 
-  Editor_Close(hwndDlg);
+  // The editor stays open on the result: closing it would hand the window back
+  // to the empty capture hole, which reads as a blank preview. Reload the GIF
+  // just written (the old model is untouched while the worker runs, so the
+  // preview keeps painting) and show the whole result, kept.
+  EditorLoadJob again = {g_pending_fn, NULL};
+  Busy_Run(hwndDlg, "Reloading GIF...", 0, Editor_LoadWorker, &again);
+  if (!again.gif)
+  {
+    // Do not keep an editor whose model no longer matches the file on disk.
+    Editor_Close(hwndDlg);
+    MessageBoxA(hwndDlg,
+      "The trimmed GIF was written, but it could not be read back.",
+      "LICEcap", MB_OK | MB_ICONINFORMATION);
+    return true;
+  }
+
+  GIFEdit_Free(s_gif);
+  s_gif = again.gif;
+  s_cur = 0;
+  s_last_ok = 0;
+  s_play = false;
+  s_drag = 0;
+  s_hot = 0;
+  s_zoom = 1;
+  s_view0 = 0;
+  edit_reset_ranges();
+
+  LayoutControls(hwndDlg);
+#ifdef _WIN32
+  ApplyWindowRegion(hwndDlg);
+  SetFocus(hwndDlg);
+#endif
+  InvalidateRect(hwndDlg, NULL, TRUE);
+  edit_repaint_buttons(hwndDlg);
+  UpdateDimBoxes(hwndDlg);
   return true;
 }
 
@@ -1178,6 +1230,14 @@ void Editor_Paint(HWND hwndDlg, HDC dc)
   const int gw = GIFEdit_Width(s_gif);
   const int gh = GIFEdit_Height(s_gif);
   unsigned int *canvas = GIFEdit_Compose(s_gif, s_cur);
+  if (canvas) s_last_ok = s_cur;
+  else if (edit_frames() > 0)
+  {
+    // Never paint an empty box: hold the last frame that composed.
+    if (s_last_ok < 0 || s_last_ok >= edit_frames()) s_last_ok = 0;
+    canvas = GIFEdit_Compose(s_gif, s_last_ok);
+    if (canvas) s_cur = s_last_ok;
+  }
 
   if (canvas && gw > 0 && gh > 0)
   {

@@ -46,3 +46,6 @@ _opentest/
 # Throwaway UI/diagnostic scripts used while fixing behaviour
 _diag*/
 _rectest*.ps1
+
+# Capturas que guarda el agente de PI-Board (no son fuente)
+artifacts/
