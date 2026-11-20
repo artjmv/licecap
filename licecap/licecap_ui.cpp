@@ -547,15 +547,22 @@ void UpdateDimBoxes(HWND hwndDlg)
 }
 
 // ---------------------------------------------------------------------------
-// still preview of the last capture (fork-only)
+// preview of the last capture (fork-only)
 // ---------------------------------------------------------------------------
 // Stopping a capture used to give the hole back: the desktop showed through
 // where the GIF had just been recorded, which reads as an empty preview. The
-// frame on screen when the capture stops is kept (a single frame, no GIF is
-// parsed) and painted there until a new capture starts or the timeline editor
-// takes the area over.
+// box now keeps the recording IN PLAY instead of freezing on one frame: the
+// pending GIF is parsed once and composed frame by frame on a timer, so Stop,
+// Edit and Apply all leave a running loop. The retained still remains as the
+// first frame (and as the fallback when the GIF cannot be read back).
 static void *s_still_px;                 // BGRA, top-down, w*4 stride
 static int s_still_w, s_still_h;
+
+static void *s_loop_gif;                 // GIFEdit model of the pending recording
+static int s_loop_i;                     // frame on show
+static DWORD s_loop_next;                // next frame due at
+static bool s_loop_on;                   // loop timer is running
+#define PREVIEW_LOOP_TIMER 5
 
 void Preview_StillFree(void)
 {
@@ -563,6 +570,96 @@ void Preview_StillFree(void)
   s_still_px = NULL;
   s_still_w = 0;
   s_still_h = 0;
+}
+
+static int preview_frames(void)
+{
+  if (!s_loop_gif) return 0;
+  const int n = GIFEdit_Frames(s_loop_gif);
+  return n > 0 ? n : 0;
+}
+
+void Preview_LoopStop(HWND hwndDlg)
+{
+  if (hwndDlg) KillTimer(hwndDlg,PREVIEW_LOOP_TIMER);
+  s_loop_on = false;
+  s_loop_i = 0;
+  if (s_loop_gif)
+  {
+    GIFEdit_Free(s_loop_gif);
+    s_loop_gif = NULL;
+  }
+}
+
+// (Re)read the pending recording and play it in the box from its first frame.
+// Apply rewrites that file, so this is called again instead of keeping the old
+// model.
+void Preview_LoopRestart(HWND hwndDlg)
+{
+  Preview_LoopStop(hwndDlg);
+  if (!hwndDlg || g_cap_state || Editor_Active()) return;
+  if (!g_pending_unsaved || !g_pending_fn[0]) return;
+
+  s_loop_gif = GIFEdit_Load(g_pending_fn);
+  if (!s_loop_gif) return;
+
+  const int w = GIFEdit_Width(s_loop_gif), h = GIFEdit_Height(s_loop_gif);
+  if (w <= 0 || h <= 0 || preview_frames() <= 0)
+  {
+    Preview_LoopStop(hwndDlg);
+    return;
+  }
+
+  // The first frame takes the place of the retained still, so the box never
+  // shows an older frame between Stop/Apply and the first tick.
+  unsigned int *px = GIFEdit_Compose(s_loop_gif,0);
+  if (px) Preview_StillKeepPixels(px,w,h);
+
+  s_loop_i = 0;
+  s_loop_next = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_loop_gif,0));
+  s_loop_on = true;
+  SetTimer(hwndDlg,PREVIEW_LOOP_TIMER,15,NULL);
+}
+
+void Preview_LoopTick(HWND hwndDlg)
+{
+  if (!s_loop_on || !s_loop_gif) return;
+
+  // Nothing to loop any more (new capture, editor took the box over, the
+  // recording was saved or discarded): drop the model and keep the still.
+  if (g_cap_state || Editor_Active() || !g_pending_unsaved || !g_pending_fn[0])
+  {
+    Preview_LoopStop(hwndDlg);
+    return;
+  }
+
+  const DWORD now = timeGetTime();
+  if ((int)(now - s_loop_next) < 0) return;
+
+  const int n = preview_frames();
+  if (n <= 0)
+  {
+    Preview_LoopStop(hwndDlg);
+    return;
+  }
+
+  int guard = 0;
+  do
+  {
+    s_loop_i = (s_loop_i + 1) % n;
+    s_loop_next += (DWORD)wdl_max(10, GIFEdit_DelayMs(s_loop_gif,s_loop_i));
+    guard++;
+  }
+  while ((int)(now - s_loop_next) >= 0 && guard < 240);
+
+  // Repaint only the capture box, so the toolbar and caption do not flicker.
+  HWND view = GetDlgItem(hwndDlg,IDC_VIEWRECT);
+  RECT vr;
+  if (view && GetWindowRect(view,&vr))
+  {
+    MapWindowPoints(NULL,hwndDlg,(LPPOINT)&vr,2);
+    InvalidateRect(hwndDlg,&vr,FALSE);
+  }
 }
 
 // LICE bitmaps can pad their row span, so the rows are repacked into a buffer
@@ -615,7 +712,7 @@ void Preview_StillKeepPixels(const unsigned int *px, int w, int h)
 
 bool Preview_StillActive(void)
 {
-  return s_still_px != NULL && !g_cap_state && !Editor_Active();
+  return (s_still_px != NULL || s_loop_gif != NULL) && !g_cap_state && !Editor_Active();
 }
 
 // The capture rect, letterboxed on black, like the editor preview.
@@ -623,8 +720,21 @@ void Preview_StillPaint(HWND hwndDlg, HDC dc)
 {
   HWND view = GetDlgItem(hwndDlg, IDC_VIEWRECT);
   RECT vr;
-  if (!view || !s_still_px || !GetWindowRect(view, &vr)) return;
+  if (!view || !GetWindowRect(view, &vr)) return;
   MapWindowPoints(NULL, hwndDlg, (LPPOINT)&vr, 2);
+
+  // The loop model composes on demand: painting costs one compose at most and
+  // shows the frame the timer is on, so the box is never stale.
+  const void *bits = s_still_px;
+  int bw = s_still_w, bh = s_still_h;
+  if (s_loop_gif)
+  {
+    const int gw = GIFEdit_Width(s_loop_gif), gh = GIFEdit_Height(s_loop_gif);
+    unsigned int *px = (gw > 0 && gh > 0 && preview_frames() > 0)
+                       ? GIFEdit_Compose(s_loop_gif, s_loop_i) : NULL;
+    if (px) { bits = px; bw = gw; bh = gh; }
+  }
+  if (!bits || bw <= 0 || bh <= 0) return;
 
   HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
   FillRect(dc, &vr, black);
@@ -633,11 +743,11 @@ void Preview_StillPaint(HWND hwndDlg, HDC dc)
   const int aw = vr.right - vr.left, ah = vr.bottom - vr.top;
   if (aw < 1 || ah < 1) return;
 
-  int dw = aw, dh = (int)((double)aw * (double)s_still_h / (double)s_still_w + 0.5);
+  int dw = aw, dh = (int)((double)aw * (double)bh / (double)bw + 0.5);
   if (dh > ah)
   {
     dh = ah;
-    dw = (int)((double)ah * (double)s_still_w / (double)s_still_h + 0.5);
+    dw = (int)((double)ah * (double)bw / (double)bh + 0.5);
   }
   if (dw < 1) dw = 1;
   if (dh < 1) dh = 1;
@@ -647,14 +757,14 @@ void Preview_StillPaint(HWND hwndDlg, HDC dc)
   BITMAPINFO bi;
   memset(&bi, 0, sizeof(bi));
   bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-  bi.bmiHeader.biWidth = s_still_w;
-  bi.bmiHeader.biHeight = -s_still_h;
+  bi.bmiHeader.biWidth = bw;
+  bi.bmiHeader.biHeight = -bh;
   bi.bmiHeader.biPlanes = 1;
   bi.bmiHeader.biBitCount = 32;
   bi.bmiHeader.biCompression = BI_RGB;
 
   SetStretchBltMode(dc, COLORONCOLOR);
-  StretchDIBits(dc, dx, dy, dw, dh, 0, 0, s_still_w, s_still_h, s_still_px, &bi,
+  StretchDIBits(dc, dx, dy, dw, dh, 0, 0, bw, bh, bits, &bi,
                 DIB_RGB_COLORS, SRCCOPY);
 }
 
@@ -1626,6 +1736,7 @@ static void ShowToolMenu(HWND hwndDlg, int id)
 
 static void DiscardPending(void)
 {
+  Preview_LoopStop(g_hwnd);
   if (g_pending_unsaved && g_pending_fn[0]) DeleteFileA(g_pending_fn);
   g_pending_unsaved = false;
   g_pending_fn[0] = 0;
@@ -1844,6 +1955,10 @@ static void TogglePause(HWND hwndDlg)
 
 static bool BeginCapture(HWND hwndDlg, const char *fn)
 {
+  // The desktop has to show through the hole again: stop the preview loop of
+  // the previous recording.
+  Preview_LoopStop(hwndDlg);
+
   int w,h;
   GetViewRectSize(&w,&h);
   if (w < 2 || h < 2) return false;
@@ -2487,6 +2602,7 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 
       Capture_Finish(hwndDlg);
       Editor_Shutdown();
+      Preview_LoopStop(hwndDlg);
       Preview_StillFree();
 
       KillTimer(hwndDlg,1);
@@ -2510,6 +2626,11 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
 
     case WM_TIMER:
       if (Busy_Active()) break;
+      if (wParam==PREVIEW_LOOP_TIMER)
+      {
+        Preview_LoopTick(hwndDlg);
+        break;
+      }
       if (wParam==2)
       {
         Editor_Tick(hwndDlg);
@@ -3105,6 +3226,8 @@ static WDL_DLGRET liceCapMainProc(HWND hwndDlg, UINT uMsg, WPARAM wParam, LPARAM
             g_pending_unsaved = true;
           }
           g_rec_is_temp = false;
+          // Keep the recording playing in the box: stopping must not freeze it.
+          Preview_LoopRestart(hwndDlg);
           UpdateDimBoxes(hwndDlg);
           InvalidateRect(hwndDlg,NULL,TRUE);
 

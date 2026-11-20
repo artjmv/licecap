@@ -188,7 +188,7 @@ void LayoutControls(HWND hwndDlg)
 void ApplyWindowRegion(HWND hwndDlg)
 {
   // In edit mode the whole window is opaque: the hole is covered by the
-  // preview of the recording, which the main window paints itself. The still
+  // preview of the recording, which the main window paints itself. The looping
   // preview of the last capture covers the hole the same way, so stopping a
   // recording never leaves the box empty.
   if (Editor_Active() || Preview_StillActive())

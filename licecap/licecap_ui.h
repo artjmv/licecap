@@ -242,10 +242,11 @@ void UpdateCaption(HWND hwndDlg);
 void UpdateStatusText(HWND hwndDlg);
 
 // ---------------------------------------------------------------------------
-// Still preview of the last capture. The capture is a hole cut out of the
-// window, so stopping it would leave an empty rectangle: the frame that was on
-// screen is kept and painted there until a new capture starts or the timeline
-// editor takes the area over.
+// Preview of the last capture. The capture is a hole cut out of the window, so
+// stopping it would leave an empty rectangle: the pending GIF is kept playing
+// there, on a timer, until a new capture starts or the timeline editor takes
+// the area over. A single retained frame only serves as the first frame (and as
+// a fallback when the GIF cannot be read back).
 // ---------------------------------------------------------------------------
 class LICE_IBitmap;
 void Preview_StillKeep(LICE_IBitmap *bm);   // snapshot the frame being captured
@@ -254,6 +255,11 @@ void Preview_StillKeepPixels(const unsigned int *px, int w, int h);
 void Preview_StillFree(void);
 bool Preview_StillActive(void);
 void Preview_StillPaint(HWND hwndDlg, HDC dc);
+// Loop the pending recording inside the capture box: (re)loads the GIF from
+// disk, so Stop, Edit, Apply and closing the editor all leave it running.
+void Preview_LoopRestart(HWND hwndDlg);
+void Preview_LoopStop(HWND hwndDlg);
+void Preview_LoopTick(HWND hwndDlg);        // advances the loop when a frame is due
 
 // ---------------------------------------------------------------------------
 // Run one worker while a modal progress window keeps the UI message loop alive.

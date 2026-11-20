@@ -603,7 +603,7 @@ static bool edit_add_range(HWND hwndDlg)
 
   s_sel = pos;
   s_cur = a;
-  s_play = false;
+  if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
   edit_invalidate(hwndDlg);
   return true;
 }
@@ -630,7 +630,7 @@ static bool edit_remove_range(HWND hwndDlg)
     s_rb[0] = n - 1;
   }
 
-  s_play = false;
+  if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
   edit_invalidate(hwndDlg);
   return true;
 }
@@ -713,6 +713,13 @@ bool Editor_Open(HWND hwndDlg)
   s_view0 = 0;
   edit_reset_ranges();
 
+  // The preview opens IN PLAY: the box keeps looping the GIF, so entering the
+  // editor never shows a frozen frame (and Pause is the only thing that stops
+  // it). The main window loop is not needed while the editor paints the box.
+  Preview_LoopStop(hwndDlg);
+  s_play = true;
+  s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif,0));
+
   LayoutControls(hwndDlg);
 #ifdef _WIN32
   ApplyWindowRegion(hwndDlg);
@@ -757,6 +764,10 @@ void Editor_Close(HWND hwndDlg)
   s_view0 = 0;
   s_last_ok = 0;
   s_src[0] = 0;
+
+  // Hand the box back playing the pending GIF (Apply may have rewritten it), so
+  // closing the editor leaves a running loop and not a retained still.
+  Preview_LoopRestart(hwndDlg);
 
   LayoutControls(hwndDlg);
 #ifdef _WIN32
@@ -838,12 +849,16 @@ bool Editor_Apply(HWND hwndDlg)
   s_gif = again.gif;
   s_cur = 0;
   s_last_ok = 0;
-  s_play = false;
   s_drag = 0;
   s_hot = 0;
   s_zoom = 1;
   s_view0 = 0;
   edit_reset_ranges();
+
+  // Apply rewrote the file: keep playing the reloaded GIF from its first kept
+  // frame instead of dropping back to a still.
+  s_play = true;
+  s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif,0));
 
   LayoutControls(hwndDlg);
 #ifdef _WIN32
@@ -937,12 +952,14 @@ bool Editor_Mouse(HWND hwndDlg, UINT msg, int x, int y)
       }
       else
       {
-        s_play = false;
+        // Seeking does not pause: the loop keeps running from the frame
+        // clicked, so a click on the track cannot freeze the preview.
         s_drag = 3;
         const int f = edit_frame_at_x(&l.track, x);
         const int r = edit_rng_at(f);
         if (r >= 0) s_sel = r;
         edit_set_cur(hwndDlg, f);
+        if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
       }
       edit_invalidate(hwndDlg);
       return true;
@@ -956,7 +973,11 @@ bool Editor_Mouse(HWND hwndDlg, UINT msg, int x, int y)
   {
     if (s_drag)
     {
-      if (s_drag == 3) edit_seek_ms(hwndDlg, edit_ms_at_x(&l.track, x));
+      if (s_drag == 3)
+      {
+        edit_seek_ms(hwndDlg, edit_ms_at_x(&l.track, x));
+        if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
+      }
       else edit_set_handle(hwndDlg, s_drag, edit_frame_at_x(&l.track, x));
       edit_invalidate(hwndDlg);
       return true;
@@ -986,6 +1007,9 @@ bool Editor_Mouse(HWND hwndDlg, UINT msg, int x, int y)
   {
     if (s_drag)
     {
+      // A scrubbed playhead stops holding the loop: it resumes from here.
+      if (s_drag == 3 && s_play)
+        s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
       s_drag = 0;
       edit_invalidate(hwndDlg);
       return true;
@@ -1024,22 +1048,22 @@ bool Editor_Key(HWND hwndDlg, WPARAM vk)
       return true;
     case 'I':
     case 'A':
-      s_play = false;
+      // Setting a range limit from the keyboard is the same as dragging its
+      // handle: it never pauses the running preview.
       edit_set_handle(hwndDlg, 1, s_cur);
+      if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
       return true;
     case 'O':
     case 'B':
-      s_play = false;
       edit_set_handle(hwndDlg, 2, s_cur);
+      if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
       return true;
     case VK_OEM_PLUS:
     case VK_ADD:
-      s_play = false;
       edit_zoom(hwndDlg, s_zoom * 2, GIFEdit_StartMs(s_gif, s_cur));
       return true;
     case VK_OEM_MINUS:
     case VK_SUBTRACT:
-      s_play = false;
       edit_zoom(hwndDlg, s_zoom / 2, GIFEdit_StartMs(s_gif, s_cur));
       return true;
     case 'N':
@@ -1053,9 +1077,9 @@ bool Editor_Key(HWND hwndDlg, WPARAM vk)
     case VK_TAB:
       if (s_nr > 1)
       {
-        s_play = false;
         s_sel = (s_sel + 1) % s_nr;
         s_cur = edit_first_kept(s_ra[s_sel]);
+        if (s_play) s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif, s_cur));
         edit_invalidate(hwndDlg);
       }
       return true;
@@ -1100,6 +1124,9 @@ bool Editor_Wheel(HWND hwndDlg, int x, int y, int delta, bool shift)
 bool Editor_Tick(HWND hwndDlg)
 {
   if (!s_open || !s_play || Busy_Active()) return false;
+  // Dragging the playhead holds the loop where the user puts it; it resumes
+  // from there on release. Dragging a range handle never pauses.
+  if (s_drag == 3) return false;
 
   const DWORD now = timeGetTime();
   if ((int)(now - s_next_tick) < 0) return false;
