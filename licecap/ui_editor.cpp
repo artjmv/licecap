@@ -839,45 +839,8 @@ bool Editor_Apply(HWND hwndDlg)
     return false;
   }
 
-  // The editor stays open on the result: closing it would hand the window back
-  // to the empty capture hole, which reads as a blank preview. Reload the GIF
-  // just written (the old model is untouched while the worker runs, so the
-  // preview keeps painting) and show the whole result, kept.
-  EditorLoadJob again = {g_pending_fn, NULL};
-  Busy_Run(hwndDlg, "Reloading GIF...", 0, Editor_LoadWorker, &again);
-  if (!again.gif)
-  {
-    // Do not keep an editor whose model no longer matches the file on disk.
-    Editor_Close(hwndDlg);
-    MessageBoxA(hwndDlg,
-      "The trimmed GIF was written, but it could not be read back.",
-      "LICEcap", MB_OK | MB_ICONINFORMATION);
-    return true;
-  }
-
-  GIFEdit_Free(s_gif);
-  s_gif = again.gif;
-  s_cur = 0;
-  s_last_ok = 0;
-  s_drag = 0;
-  s_hot = 0;
-  s_zoom = 1;
-  s_view0 = 0;
-  edit_reset_ranges();
-
-  // Apply rewrote the file: keep playing the reloaded GIF from its first kept
-  // frame instead of dropping back to a still.
-  s_play = true;
-  s_next_tick = timeGetTime() + (DWORD)wdl_max(10, GIFEdit_DelayMs(s_gif,0));
-
-  LayoutControls(hwndDlg);
-#ifdef _WIN32
-  ApplyWindowRegion(hwndDlg);
-  SetFocus(hwndDlg);
-#endif
-  InvalidateRect(hwndDlg, NULL, TRUE);
-  edit_repaint_buttons(hwndDlg);
-  UpdateDimBoxes(hwndDlg);
+  // Return to the main window, which reloads and plays the trimmed GIF.
+  Editor_Close(hwndDlg);
   return true;
 }
 
